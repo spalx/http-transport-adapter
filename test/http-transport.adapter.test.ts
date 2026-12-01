@@ -1,7 +1,7 @@
 import { after, afterEach, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http, { createServer, type Server } from 'node:http';
-import { createServer as createNetServer, type AddressInfo } from 'node:net';
+import { connect, createServer as createNetServer, type AddressInfo } from 'node:net';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -111,6 +111,7 @@ describe('HTTPTransportAdapter response logging', () => {
 
 describe('HTTPTransportAdapter endpoint', () => {
   const ECHO_ACTION = 'test.echo';
+  const CIRCULAR_ACTION = 'test.circular';
   let adapter: InstanceType<typeof HTTPTransportAdapter>;
   let port: number;
 
@@ -132,6 +133,11 @@ describe('HTTPTransportAdapter endpoint', () => {
       text: (req.data as { text: string }).text,
       length: (req.data as { text: string }).text.length,
     }));
+    transportService.setActionHandler(CIRCULAR_ACTION, async () => {
+      const reply: Record<string, unknown> = {};
+      reply.self = reply;
+      return reply;
+    });
     adapter = new HTTPTransportAdapter(port);
     await adapter.init();
   });
@@ -275,6 +281,26 @@ describe('HTTPTransportAdapter endpoint', () => {
 
     assert.equal(answer.status, 404);
     assert.equal(await waitForLine('Request rejected'), 'Request rejected: GET /http-transport 404 (0 bytes)');
+  });
+
+  it('drops the connection when the reply fails after it has started, and keeps answering', async () => {
+    const body = JSON.stringify(CorrelatedMessage.create(CORRELATION_ID, CIRCULAR_ACTION, 'http', {}));
+
+    await assert.rejects(send('POST', '/http-transport', body), /socket hang up|ECONNRESET/);
+
+    assert.match(await waitForLine('Request failed'), /^Request failed: POST \/http-transport \S/);
+    await assertEchoWorks();
+  });
+
+  it('keeps answering when a client drops in the middle of its body', async () => {
+    const socket = connect(port, '127.0.0.1');
+    await new Promise<void>(resolve => socket.once('connect', () => resolve()));
+    socket.write('POST /http-transport HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n{"id":');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    socket.destroy();
+
+    assert.match(await waitForLine('Request failed'), /^Request failed: POST \/http-transport \S/);
+    await assertEchoWorks();
   });
 
   it('keeps Hebrew text intact when a character is split across chunks', async () => {
