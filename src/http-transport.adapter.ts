@@ -5,6 +5,12 @@ import { BaseError, BadRequestError, InternalServerError } from '@spalx/rest-pkg
 import { httpLogger } from '@spalx/common-loggers-pkg';
 
 const HTTP_TRANSPORT_ENDPOINT = '/http-transport';
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+interface ReceivedBody {
+  body: Buffer | null; // null when the body grew past MAX_BODY_BYTES
+  bytes: number;
+}
 
 class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
   private server: Server | null = null;
@@ -26,20 +32,9 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
       throw new InternalServerError('HTTP transport needs a port in order to consume (receive) actions');
     }
 
-    this.server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-      if (req.method !== 'POST' || req.url !== HTTP_TRANSPORT_ENDPOINT) {
-        // Let other handlers deal with it
-        return;
-      }
-
-      let body = '';
-      req.on('data', chunk => { body += chunk; });
-      req.on('end', async () => {
-        const req: CorrelatedMessage | null = body ? JSON.parse(body) : null;
-        httpLogger.info(`Request received: POST ${HTTP_TRANSPORT_ENDPOINT} ${this.describeMessage(req, body)}`);
-
-        await this.handleHTTPRequest(req, res);
-      });
+    this.server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      // Node exits on an unhandled rejection, so nothing one request does may escape this catch.
+      this.receiveRequest(req, res).catch(err => this.failRequest(req, res, err));
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -75,6 +70,89 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
     }
 
     return await this.sendHTTPRequest(req, options);
+  }
+
+  private async receiveRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== 'POST' || req.url !== HTTP_TRANSPORT_ENDPOINT) {
+      this.rejectRequest(req, res, 404, 'Not found', 0);
+      return;
+    }
+
+    if (Number(req.headers['content-length']) > MAX_BODY_BYTES) {
+      this.rejectRequest(req, res, 413, `Request body is larger than ${MAX_BODY_BYTES} bytes`, 0);
+      return;
+    }
+
+    const { body, bytes } = await this.readBody(req);
+    if (!body) {
+      this.rejectRequest(req, res, 413, `Request body is larger than ${MAX_BODY_BYTES} bytes`, bytes);
+      return;
+    }
+
+    // Decoded once, so a multi-byte character split across chunks stays whole.
+    const text = body.toString('utf8');
+    let message: CorrelatedMessage | null;
+    try {
+      message = text ? JSON.parse(text) : null;
+    } catch {
+      this.rejectRequest(req, res, 400, 'Request body is not valid JSON', bytes);
+      return;
+    }
+
+    httpLogger.info(`Request received: POST ${HTTP_TRANSPORT_ENDPOINT} ${this.describeMessage(message, text)}`);
+
+    await this.handleHTTPRequest(message, res);
+  }
+
+  // Stops gathering at MAX_BODY_BYTES, so an oversized body is never held in memory.
+  private readBody(req: IncomingMessage): Promise<ReceivedBody> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+
+      const onData = (chunk: Buffer): void => {
+        bytes += chunk.length;
+        if (bytes > MAX_BODY_BYTES) {
+          req.off('data', onData);
+          req.off('end', onEnd);
+          req.pause();
+          chunks.length = 0;
+          resolve({ body: null, bytes });
+          return;
+        }
+        chunks.push(chunk);
+      };
+      const onEnd = (): void => resolve({ body: Buffer.concat(chunks), bytes });
+
+      req.on('data', onData);
+      req.on('end', onEnd);
+      req.on('error', reject);
+    });
+  }
+
+  // The connection is closed, so the rest of a refused body is never read.
+  private rejectRequest(req: IncomingMessage, res: ServerResponse, status: number, error: string, bytes: number): void {
+    httpLogger.warn(`Request rejected: ${req.method} ${this.describePath(req)} ${status} (${bytes} bytes)`);
+
+    res.writeHead(status, { 'Content-Type': 'application/json', Connection: 'close' });
+    res.end(JSON.stringify({ error }));
+  }
+
+  private failRequest(req: IncomingMessage, res: ServerResponse, err: unknown): void {
+    httpLogger.error(`Request failed: ${req.method} ${this.describePath(req)} ${err instanceof Error ? err.message : String(err)}`);
+
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+
+    res.writeHead(500, { 'Content-Type': 'application/json', Connection: 'close' });
+    res.end(JSON.stringify({ error: 'Internal Server Error' }));
+  }
+
+  // A query string can carry anything, so it stays out of the logs.
+  private describePath(req: IncomingMessage): string {
+    return (req.url ?? '').split('?')[0];
   }
 
   // Bodies can carry files and personal data, so only what identifies the message is logged.
