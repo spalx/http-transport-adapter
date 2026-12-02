@@ -1,11 +1,34 @@
 import http, { createServer, IncomingMessage, ServerResponse, Server } from 'http';
 import { CorrelatedMessage, TransportAdapter, transportService } from '@spalx/transport-pkg';
 import { IAppPkg, AppRunPriority } from '@spalx/app-life-cycle-pkg';
+import { KeyObject } from 'crypto';
 import { BaseError, BadRequestError, InternalServerError } from '@spalx/rest-pkg';
 import { httpLogger } from '@spalx/common-loggers-pkg';
 
+import {
+  ANY_CALLER,
+  HTTPTransportSigningOptions,
+  REFUSAL_MESSAGES,
+  RefusalReason,
+  SeenMessages,
+  checkSignature,
+  parsePrivateKey,
+  parseServiceName,
+  parseTrustedKeys,
+  signatureHeaders,
+} from './call-signing';
+import TransportStatusError from './transport-status.error';
+
 const HTTP_TRANSPORT_ENDPOINT = '/http-transport';
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+const LOGGABLE_ACTION = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+interface Signing {
+  serviceName: string;
+  privateKey: KeyObject;
+  trustedKeys: Map<string, KeyObject[]>;
+}
 
 interface ReceivedBody {
   body: Buffer | null; // null when the body grew past MAX_BODY_BYTES
@@ -15,11 +38,21 @@ interface ReceivedBody {
 class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
   private server: Server | null = null;
   private port: number;
+  private signing: Signing | null = null;
+  private seenMessages = new SeenMessages();
 
-  constructor(port: number = 0) {
+  // Without signing options the adapter neither signs what it sends nor checks who calls it.
+  constructor(port: number = 0, signing?: HTTPTransportSigningOptions) {
     super();
 
     this.port = port;
+    if (signing) {
+      this.signing = {
+        serviceName: parseServiceName(signing.serviceName),
+        privateKey: parsePrivateKey(signing.privateKey),
+        trustedKeys: parseTrustedKeys(signing.trustedKeys ?? ''),
+      };
+    }
   }
 
   async init(): Promise<void> {
@@ -30,6 +63,10 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
 
     if (!this.port) {
       throw new InternalServerError('HTTP transport needs a port in order to consume (receive) actions');
+    }
+
+    if (this.signing) {
+      this.assertCallersDeclared(Object.keys(actionHandlers));
     }
 
     this.server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -89,6 +126,16 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
       return;
     }
 
+    let caller: string | undefined;
+    if (this.signing) {
+      const checked = checkSignature(req.headers, body, this.signing.trustedKeys);
+      if (checked.refusal) {
+        this.refuseRequest(req, res, checked.caller, undefined, checked.refusal, bytes);
+        return;
+      }
+      caller = checked.caller;
+    }
+
     // Decoded once, so a multi-byte character split across chunks stays whole.
     const text = body.toString('utf8');
     let message: CorrelatedMessage | null;
@@ -96,6 +143,10 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
       message = text ? JSON.parse(text) : null;
     } catch {
       this.rejectRequest(req, res, 400, 'Request body is not valid JSON', bytes);
+      return;
+    }
+
+    if (caller && !this.admitMessage(req, res, caller, message, bytes)) {
       return;
     }
 
@@ -138,6 +189,63 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
     res.end(JSON.stringify({ error }));
   }
 
+  // A signed call that is not a message goes on to the 400 an unknown action gets: it is its caller's own bug.
+  private admitMessage(req: IncomingMessage, res: ServerResponse, caller: string, message: unknown, bytes: number): boolean {
+    if (!message || typeof message !== 'object') {
+      return true;
+    }
+
+    const { id, action } = message as { id?: unknown; action?: unknown };
+    const actionName = typeof action === 'string' ? action : '';
+
+    if (typeof id !== 'string' || !id) {
+      this.rejectRequest(req, res, 400, 'Message has no id', bytes);
+      return false;
+    }
+    if (this.seenMessages.has(caller, id)) {
+      this.refuseRequest(req, res, caller, actionName, 'replayed', bytes);
+      return false;
+    }
+
+    // An action without a handler has no callers, so a caller can't tell a missing action from a forbidden one.
+    const callers = Object.hasOwn(transportService.getActionHandlers(), actionName)
+      ? transportService.getActionCallers(actionName) ?? []
+      : [];
+    if (!callers.includes(caller) && !callers.includes(ANY_CALLER)) {
+      this.refuseRequest(req, res, caller, actionName, 'not allowed', bytes);
+      return false;
+    }
+
+    this.seenMessages.add(caller, id);
+
+    return true;
+  }
+
+  private refuseRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    caller: string | undefined,
+    action: string | undefined,
+    reason: RefusalReason,
+    bytes: number
+  ): void {
+    const loggedAction = action === undefined ? '-' : LOGGABLE_ACTION.test(action) ? action : '?';
+    httpLogger.warn(`Request refused: ${caller ?? '-'} ${loggedAction} ${reason}`);
+
+    this.rejectRequest(req, res, 403, REFUSAL_MESSAGES[reason], bytes);
+  }
+
+  private assertCallersDeclared(actions: string[]): void {
+    if (!this.signing?.trustedKeys.size) {
+      throw new InternalServerError('HTTP transport has no trusted keys, so it would refuse every call it receives');
+    }
+
+    const undeclared = actions.filter(action => !transportService.getActionCallers(action));
+    if (undeclared.length) {
+      throw new InternalServerError(`HTTP transport actions have no callers declared: ${undeclared.join(', ')}`);
+    }
+  }
+
   private failRequest(req: IncomingMessage, res: ServerResponse, err: unknown): void {
     httpLogger.error(`Request failed: ${req.method} ${this.describePath(req)} ${err instanceof Error ? err.message : String(err)}`);
 
@@ -160,6 +268,20 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
     return `${req?.action} ${req?.correlation_id} (${Buffer.byteLength(body)} bytes)`;
   }
 
+  // The receiver answers anything but a message with {"error": "<message>"}.
+  private describeAnswerError(responseData: string, statusMessage: string | undefined): string {
+    try {
+      const { error } = JSON.parse(responseData) as { error?: unknown };
+      if (typeof error === 'string' && error) {
+        return error;
+      }
+    } catch {
+      // Not JSON: fall back to the status text.
+    }
+
+    return statusMessage || 'Request failed';
+  }
+
   private getRequestUrl(options: Record<string, unknown>) {
     return `http://${options['host']}:${options['port']}${HTTP_TRANSPORT_ENDPOINT}`;
   }
@@ -167,6 +289,7 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
   private sendHTTPRequest(req: CorrelatedMessage, options: Record<string, unknown>): Promise<CorrelatedMessage> {
     return new Promise((resolve, reject) => {
       const jsonData: string = JSON.stringify(req);
+      const body = Buffer.from(jsonData);
 
       const requestOptions: http.RequestOptions = {
         hostname: options['host'] as string,
@@ -175,28 +298,39 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(jsonData)
+          'Content-Length': body.length,
+          ...(this.signing ? signatureHeaders(this.signing.serviceName, this.signing.privateKey, body) : {}),
         },
       };
 
       httpLogger.info(`Request sent: POST ${this.getRequestUrl(options)} ${this.describeMessage(req, jsonData)}`);
 
       const httpReq = http.request(requestOptions, (res) => {
-        let responseData = '';
+        const chunks: Buffer[] = [];
 
-        res.on('data', (chunk) => {
-          responseData += chunk;
+        res.on('data', (chunk: Buffer) => {
+          chunks.push(chunk);
         });
 
+        res.on('error', (err) => reject(err));
+
+        // A throw here would escape the promise and stop the process, so every outcome settles it instead.
         res.on('end', () => {
+          const responseData = Buffer.concat(chunks).toString('utf8');
           httpLogger.info(`Response received: POST ${this.getRequestUrl(options)} ${this.describeMessage(req, responseData)}`);
-          resolve(CorrelatedMessage.parse(responseData));
+          try {
+            if (res.statusCode !== 200) {
+              throw new TransportStatusError(res.statusCode ?? 500, this.describeAnswerError(responseData, res.statusMessage));
+            }
+            resolve(CorrelatedMessage.parse(responseData));
+          } catch (err) {
+            reject(err);
+          }
         });
       });
 
       httpReq.on('error', (err) => reject(err));
-      httpReq.write(jsonData);
-      httpReq.end();
+      httpReq.end(body);
     });
   }
 
