@@ -23,6 +23,9 @@ its message id was already accepted from that caller, or its action doesn't list
 than once in `trustedKeys`, so a key can be replaced without refusing calls. A receiving adapter refuses to start
 without trusted keys, or when any action has no callers list.
 
+The handler of an accepted call gets the verified caller as `context.caller`, so it can check that a request concerns
+the caller itself. It comes from the signature, never from the message.
+
 Make a key pair with:
 
 ```sh
@@ -30,7 +33,7 @@ openssl genpkey -algorithm ed25519 -outform DER | base64                    # pr
 echo "<private key>" | base64 -d | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | base64  # public key
 ```
 
-Without signing options, the adapter neither signs nor checks.
+Without signing options, the adapter neither signs nor checks, and `context.caller` is `undefined`.
 
 A send that gets an answer other than 200 fails with a `TransportStatusError` carrying that status and the answer's
 `error` text.

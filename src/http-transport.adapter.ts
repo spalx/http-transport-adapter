@@ -1,5 +1,5 @@
 import http, { createServer, IncomingMessage, ServerResponse, Server } from 'http';
-import { CorrelatedMessage, TransportAdapter, transportService } from '@spalx/transport-pkg';
+import { ActionHandler, CorrelatedMessage, TransportAdapter, transportService } from '@spalx/transport-pkg';
 import { IAppPkg, AppRunPriority } from '@spalx/app-life-cycle-pkg';
 import { KeyObject } from 'crypto';
 import { BaseError, BadRequestError, InternalServerError } from '@spalx/rest-pkg';
@@ -56,7 +56,7 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
   }
 
   async init(): Promise<void> {
-    const actionHandlers: Record<string, (req: CorrelatedMessage) => Promise<object>> = transportService.getActionHandlers();
+    const actionHandlers: Record<string, ActionHandler> = transportService.getActionHandlers();
     if (!Object.keys(actionHandlers).length) {
       return;
     }
@@ -152,7 +152,7 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
 
     httpLogger.info(`Request received: POST ${HTTP_TRANSPORT_ENDPOINT} ${this.describeMessage(message, text)}`);
 
-    await this.handleHTTPRequest(message, res);
+    await this.handleHTTPRequest(message, res, caller);
   }
 
   // Stops gathering at MAX_BODY_BYTES, so an oversized body is never held in memory.
@@ -334,20 +334,21 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
     });
   }
 
-  private async handleHTTPRequest(req: CorrelatedMessage | null, res: ServerResponse): Promise<void> {
-    const actionHandlers: Record<string, (req: CorrelatedMessage) => Promise<object>> = transportService.getActionHandlers();
+  // caller is the sender the signature proved, never a name taken from the message; undefined without signing options.
+  private async handleHTTPRequest(req: CorrelatedMessage | null, res: ServerResponse, caller: string | undefined): Promise<void> {
+    const actionHandlers: Record<string, ActionHandler> = transportService.getActionHandlers();
 
     try {
       if (!req || !actionHandlers[req.action]) {
         throw new BadRequestError(`Invalid action provided: ${req?.action}`);
       }
 
-      const handler: (req: CorrelatedMessage) => Promise<object> = actionHandlers[req.action];
+      const handler: ActionHandler = actionHandlers[req.action];
       if (!handler) {
         throw new InternalServerError(`Handler not defined for action: ${req.action}`);
       }
 
-      await this.executeActionHandler(handler, req, res);
+      await this.executeActionHandler(handler, req, res, caller);
     } catch (error) {
       let status = 500;
       let errorMessage = 'Internal Server Error';
@@ -362,12 +363,17 @@ class HTTPTransportAdapter extends TransportAdapter implements IAppPkg {
     }
   }
 
-  private async executeActionHandler(handler: (req: CorrelatedMessage) => Promise<object>, req: CorrelatedMessage, res: ServerResponse): Promise<void> {
+  private async executeActionHandler(
+    handler: ActionHandler,
+    req: CorrelatedMessage,
+    res: ServerResponse,
+    caller: string | undefined
+  ): Promise<void> {
     let error: unknown | undefined;
     let responseData: object | undefined;
 
     try {
-      responseData = await handler(req);
+      responseData = await handler(req, { caller });
     } catch (err) {
       error = err;
     } finally {

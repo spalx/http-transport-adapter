@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Transport from 'winston-transport';
 import { httpLogger } from '@spalx/common-loggers-pkg';
-import { CorrelatedMessage, transportService } from '@spalx/transport-pkg';
+import { CorrelatedMessage, transportService, type ActionContext } from '@spalx/transport-pkg';
 import { HTTPTransportAdapter } from '../dist/index.js';
 
 const ACTION = 'reports.getCharges';
@@ -112,6 +112,8 @@ describe('HTTPTransportAdapter response logging', () => {
 describe('HTTPTransportAdapter endpoint', () => {
   const ECHO_ACTION = 'test.echo';
   const CIRCULAR_ACTION = 'test.circular';
+  const CONTEXT_ACTION = 'test.context';
+  let contexts: (ActionContext | undefined)[] = [];
   let adapter: InstanceType<typeof HTTPTransportAdapter>;
   let port: number;
 
@@ -137,6 +139,10 @@ describe('HTTPTransportAdapter endpoint', () => {
       const reply: Record<string, unknown> = {};
       reply.self = reply;
       return reply;
+    });
+    transportService.setActionHandler(CONTEXT_ACTION, async (_req, context) => {
+      contexts.push(context);
+      return {};
     });
     adapter = new HTTPTransportAdapter(port);
     await adapter.init();
@@ -181,6 +187,16 @@ describe('HTTPTransportAdapter endpoint', () => {
     assert.equal(answer.status, 200);
     assert.equal(JSON.parse(answer.body).data.text, 'still here');
   }
+
+  it('hands the handler no caller when it has no signing options, whatever the message says', async () => {
+    contexts = [];
+    const message = { ...CorrelatedMessage.create(CORRELATION_ID, CONTEXT_ACTION, 'http', { caller: 'gateway' }), caller: 'gateway' };
+
+    const answer = await send('POST', '/http-transport', JSON.stringify(message));
+
+    assert.equal(answer.status, 200);
+    assert.deepEqual(contexts, [{ caller: undefined }]);
+  });
 
   it('answers 400 to a body that is not JSON and keeps answering', async () => {
     const answer = await send('POST', '/http-transport', '{');

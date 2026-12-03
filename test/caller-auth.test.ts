@@ -10,11 +10,13 @@ import { join } from 'node:path';
 import Transport from 'winston-transport';
 import { httpLogger } from '@spalx/common-loggers-pkg';
 import { BaseError } from '@spalx/rest-pkg';
-import { CorrelatedMessage, transportService } from '@spalx/transport-pkg';
+import { CorrelatedMessage, transportService, type ActionContext } from '@spalx/transport-pkg';
+import { HTTPTransportAdapter as PublishedHTTPTransportAdapter } from 'http-transport-adapter-1.1.0';
 import { HTTPTransportAdapter } from '../dist/index.js';
 
 const CHARGE = 'things.charge';
 const REGISTER = 'things.register';
+const WHO_AM_I = 'things.whoAmI';
 const MARKER = 'request-body-marker';
 
 class CapturingTransport extends Transport {
@@ -153,6 +155,7 @@ describe('HTTPTransportAdapter caller authentication', () => {
   let port: number;
   let charges = 0;
   let registrations: string[] = [];
+  let contexts: (ActionContext | undefined)[] = [];
 
   before(async () => {
     port = await freePort();
@@ -163,6 +166,10 @@ describe('HTTPTransportAdapter caller authentication', () => {
     transportService.setActionHandler(REGISTER, async req => {
       registrations.push((req.data as { name: string }).name);
       return {};
+    }, ['*']);
+    transportService.setActionHandler(WHO_AM_I, async (_req, context) => {
+      contexts.push(context);
+      return { caller: context?.caller };
     }, ['*']);
     receiver = new HTTPTransportAdapter(port, { serviceName: 'receiver', privateKey: receiverSelf.privateText, trustedKeys: TRUSTED });
     await receiver.init();
@@ -175,6 +182,7 @@ describe('HTTPTransportAdapter caller authentication', () => {
   afterEach(() => {
     charges = 0;
     registrations = [];
+    contexts = [];
     capture.lines = [];
     assert.deepEqual(escapedErrors.splice(0), [], 'an error escaped the adapter');
   });
@@ -247,6 +255,32 @@ describe('HTTPTransportAdapter caller authentication', () => {
     await sender(kafka, 'kafka').send(CorrelatedMessage.create('c', REGISTER, 'HTTP', { name: 'kafka' }), { host: '127.0.0.1', port });
 
     assert.deepEqual(registrations, ['billing', 'kafka']);
+  });
+
+  it('hands the handler the caller that signed the call', async () => {
+    const reply = await sender(billing, 'billing').send(CorrelatedMessage.create('c', WHO_AM_I, 'HTTP', {}), { host: '127.0.0.1', port });
+
+    assert.deepEqual(contexts, [{ caller: 'billing' }]);
+    assert.deepEqual(reply.data, { caller: 'billing' });
+  });
+
+  it('hands the handler the signer, whatever caller name the message itself carries', async () => {
+    const message = { ...CorrelatedMessage.create('c', WHO_AM_I, 'HTTP', { caller: 'gateway' }), caller: 'gateway' };
+    const body = Buffer.from(JSON.stringify(message));
+
+    const answer = await post(body, signedHeaders('billing', billing.privateKey, body));
+
+    assert.equal(answer.status, 200);
+    assert.deepEqual(contexts, [{ caller: 'billing' }]);
+  });
+
+  it('hands the handler the caller of a call sent by the published 1.1.0 adapter', async () => {
+    const published = new PublishedHTTPTransportAdapter(0, { serviceName: 'kafka', privateKey: kafka.privateText });
+
+    const reply = await published.send(CorrelatedMessage.create('c', WHO_AM_I, 'HTTP', {}), { host: '127.0.0.1', port });
+
+    assert.deepEqual(contexts, [{ caller: 'kafka' }]);
+    assert.deepEqual(reply.data, { caller: 'kafka' });
   });
 
   it('accepts a signature made by openssl, as a shell script makes it', async () => {

@@ -1,6 +1,6 @@
 {
   "name": "@spalx/http-transport-adapter",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
@@ -11,10 +11,11 @@
     "@spalx/app-life-cycle-pkg": "^1.1.0",
     "@spalx/common-loggers-pkg": "^1.0.5",
     "@spalx/rest-pkg": "^1.0.8",
-    "@spalx/transport-pkg": "^1.4.0"
+    "@spalx/transport-pkg": "^1.5.0"
   },
   "devDependencies": {
     "@types/node": "^22.20.2",
+    "http-transport-adapter-1.1.0": "npm:@spalx/http-transport-adapter@1.1.0",
     "typescript": "^7.0.2",
     "winston-transport": "^4.9.0"
   }

@@ -1,3 +1,4 @@
 minimumReleaseAgeExclude:
   - '@spalx/transport-pkg'
   - '@spalx/app-life-cycle-pkg'
+  - '@spalx/http-transport-adapter'

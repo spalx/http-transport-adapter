@@ -18,12 +18,15 @@ importers:
         specifier: ^1.0.8
         version: 1.0.8
       '@spalx/transport-pkg':
-        specifier: ^1.4.0
-        version: 1.4.0
+        specifier: ^1.5.0
+        version: 1.5.0
     devDependencies:
       '@types/node':
         specifier: ^22.20.2
         version: 22.20.3
+      http-transport-adapter-1.1.0:
+        specifier: npm:@spalx/http-transport-adapter@1.1.0
+        version: '@spalx/http-transport-adapter@1.1.0'
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
@@ -53,11 +56,17 @@ packages:
   '@spalx/common-loggers-pkg@1.0.5':
     resolution: {integrity: sha512-FEHMa5acebl20gH+76YgBPdBT49ZuyKHecjQONYkiHWdsXxFaQCmSJTVNKSLZWD+ZOkSAz9AWizvfO1etdWaQQ==}
 
+  '@spalx/http-transport-adapter@1.1.0':
+    resolution: {integrity: sha512-tCqAXGxpcrQp49tH/sPQ3ZAKOEB/akT/vrti0A0/8i3TNy8uYdiKOsYGxyZ7Ns8XsBBnm+8jxxLL+MkM+EYBHw==}
+
   '@spalx/rest-pkg@1.0.8':
     resolution: {integrity: sha512-Y14dMhhiXBTpWz7T/3EJDn1de9Rm0QpxWml9tdPhGV3RSakNS5ICr1fxq0Na+q8SpHOBpYYWN1h0Osod4L+dnQ==}
 
   '@spalx/transport-pkg@1.4.0':
     resolution: {integrity: sha512-50kWlmNxZC3p+DMpEY69v/k0Fa8/prLbBydibxvmtPZvUX9lNh/8iqhVkh7LrwC2VYX3hKd1/lT25zUVZ+D1Zg==}
+
+  '@spalx/transport-pkg@1.5.0':
+    resolution: {integrity: sha512-G0Tfu5cH+vMKZQTBBxY+0Pn2Rg9iQtp0rGKVtzYHtDa+cOuhZu3/d1umiJBhHCQiLkGUuKMx7xwNz7Pe+SnuUw==}
 
   '@types/node@22.20.3':
     resolution: {integrity: sha512-DZmzkmwHzXrLPAXPyKNDzlIwMMUZCVacoD25ywdy5YTKGbOx/2ld+Q38Im2zJ0vBuZP5Prd3VZutKZyXwkOS8A==}
@@ -396,12 +405,25 @@ snapshots:
       winston: 3.19.0
       winston-daily-rotate-file: 5.0.0(winston@3.19.0)
 
+  '@spalx/http-transport-adapter@1.1.0':
+    dependencies:
+      '@spalx/app-life-cycle-pkg': 1.1.0
+      '@spalx/common-loggers-pkg': 1.0.5
+      '@spalx/rest-pkg': 1.0.8
+      '@spalx/transport-pkg': 1.4.0
+
   '@spalx/rest-pkg@1.0.8':
     dependencies:
       qs: 6.16.0
       zod: 4.6.5
 
   '@spalx/transport-pkg@1.4.0':
+    dependencies:
+      '@spalx/app-life-cycle-pkg': 1.1.0
+      '@spalx/rest-pkg': 1.0.8
+      zod: 4.6.5
+
+  '@spalx/transport-pkg@1.5.0':
     dependencies:
       '@spalx/app-life-cycle-pkg': 1.1.0
       '@spalx/rest-pkg': 1.0.8
